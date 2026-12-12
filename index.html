@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RGB круг</title>
+<style>
+  body{margin:0;padding:20px;background:#15161a;color:#eee;font-family:system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;gap:16px}
+  button{font-size:18px;padding:12px 24px;border:0;border-radius:10px;cursor:pointer}
+  #wrap{position:relative;width:min(320px,90vw);aspect-ratio:1}
+  canvas{width:100%;height:100%;touch-action:none;cursor:crosshair}
+  #dot{position:absolute;width:18px;height:18px;border:3px solid #fff;border-radius:50%;box-shadow:0 0 4px #000;transform:translate(-50%,-50%);left:50%;top:50%;pointer-events:none}
+  input{width:min(320px,90vw)}
+  #preview{width:min(320px,90vw);height:50px;border-radius:10px;background:#fff}
+</style>
+</head>
+<body>
+  <button id="connect">Подключить Arduino</button>
+  <div id="status">Не подключено</div>
+  <div id="wrap"><canvas id="wheel" width="320" height="320"></canvas><div id="dot"></div></div>
+  <label for="bright">Яркость</label>
+  <input id="bright" type="range" min="0" max="100" value="100">
+  <div id="preview"></div>
+  <div id="value">255, 255, 255</div>
+<script>
+const $ = id => document.getElementById(id);
+const canvas = $('wheel'), ctx = canvas.getContext('2d');
+let hue = 0, sat = 0, writer = null, latest = '255,255,255', sent = '', busy = false;
+
+function hsv(h, s, v) {
+  const f = n => { const k = (n + h / 60) % 6; return Math.round(255 * (v - v * s * Math.max(0, Math.min(k, 4 - k, 1)))); };
+  return [f(5), f(3), f(1)];
+}
+
+// рисуем круг
+const size = canvas.width, R = size / 2, img = ctx.createImageData(size, size);
+for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+  const dx = x - R, dy = y - R, d = Math.hypot(dx, dy);
+  if (d > R) continue;
+  const h = (Math.atan2(dy, dx) * 180 / Math.PI + 360) % 360;
+  img.data.set([...hsv(h, d / R, 1), 255], (y * size + x) * 4);
+}
+ctx.putImageData(img, 0, 0);
+
+function update() {
+  const c = hsv(hue, sat, $('bright').value / 100);
+  latest = c.join(',');
+  $('preview').style.background = `rgb(${latest})`;
+  $('value').textContent = c.join(', ');
+}
+
+function pick(e) {
+  const box = canvas.getBoundingClientRect(), r = box.width / 2;
+  let dx = e.clientX - box.left - r, dy = e.clientY - box.top - r;
+  const d = Math.hypot(dx, dy);
+  if (d > r) { dx *= r / d; dy *= r / d; }
+  hue = (Math.atan2(dy, dx) * 180 / Math.PI + 360) % 360;
+  sat = Math.min(d / r, 1);
+  $('dot').style.left = (r + dx) + 'px';
+  $('dot').style.top = (r + dy) + 'px';
+  update();
+}
+canvas.addEventListener('pointerdown', e => { canvas.setPointerCapture(e.pointerId); pick(e); });
+canvas.addEventListener('pointermove', e => { if (e.buttons) pick(e); });
+$('bright').addEventListener('input', update);
+
+// отправляем только свежий цвет, не чаще раза в 30 мс
+let dev = null, epOut = 0;
+setInterval(async () => {
+  if (!writer || busy || latest === sent) return;
+  busy = true;
+  const value = latest;
+  try {
+    const res = await dev.transferOut(epOut, new TextEncoder().encode(value + '\n'));
+    if (res.status !== 'ok') throw new Error(res.status);
+    sent = value;
+  } catch (err) {
+    writer = null;
+    $('status').textContent = 'Связь потеряна, обновите страницу';
+  }
+  busy = false;
+}, 30);
+
+const vendor = (request, value, index) =>
+  dev.controlTransferOut({ requestType: 'vendor', recipient: 'device', request, value, index });
+
+$('connect').addEventListener('click', async () => {
+  if (!navigator.usb) {
+    $('status').textContent = 'Откройте страницу в Chrome по ссылке https';
+    return;
+  }
+  try {
+    dev = await navigator.usb.requestDevice({ filters: [] });
+    await dev.open();
+    if (!dev.configuration) await dev.selectConfiguration(1);
+    const ch340 = dev.vendorId === 0x1A86;
+    let data, ctrl;
+    for (const i of dev.configuration.interfaces) {
+      const cls = i.alternate.interfaceClass;
+      if (cls === 2) ctrl = i;
+      if (cls === (ch340 ? 255 : 10)) data = i;
+    }
+    if (ctrl) await dev.claimInterface(ctrl.interfaceNumber);
+    await dev.claimInterface(data.interfaceNumber);
+    epOut = data.alternate.endpoints.find(e => e.direction === 'out' && e.type === 'bulk').endpointNumber;
+
+    if (ch340) {          // клон Uno: 115200, 8N1
+      await vendor(0xA1, 0, 0);
+      await vendor(0x9A, 0x1312, 0xCC83);
+      await vendor(0x9A, 0x0F2C, 0x0008);
+      await vendor(0x9A, 0x2518, 0x00C3);
+      await vendor(0xA4, 0xFF9F, 0);
+    } else {              // оригинальная Uno: 115200, 8N1
+      const target = { requestType: 'class', recipient: 'interface', index: ctrl.interfaceNumber };
+      await dev.controlTransferOut({ ...target, request: 0x20, value: 0 },
+        new Uint8Array([0x00, 0xC2, 0x01, 0x00, 0, 0, 8]));
+      await dev.controlTransferOut({ ...target, request: 0x22, value: 3 });
+    }
+    $('status').textContent = 'Подключаюсь...';
+    await new Promise(ok => setTimeout(ok, 2000));
+    writer = true;
+    sent = '';
+    $('status').textContent = 'Подключено';
+  } catch (err) {
+    $('status').textContent = 'Ошибка: ' + err.message;
+  }
+});
+</script>
+</body>
+</html>
